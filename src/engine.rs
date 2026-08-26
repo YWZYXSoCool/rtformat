@@ -25,7 +25,10 @@ impl fmt::Display for Core<'_> {
 /// lowercase `0x` prefix, even for `{:X}` (only the digits are uppercased).
 fn radix_prefix(ty: FormatType) -> &'static str {
     match ty {
-        FormatType::LowerHex | FormatType::UpperHex => "0x",
+        FormatType::LowerHex
+        | FormatType::UpperHex
+        | FormatType::DebugLowerHex
+        | FormatType::DebugUpperHex => "0x",
         FormatType::Octal => "0o",
         FormatType::Binary => "0b",
         _ => "",
@@ -41,6 +44,9 @@ fn note_write(result: fmt::Result) -> Result<(), FormatError> {
 ///
 /// Copies of `fill` are packed into a stack buffer and written in chunks, so
 /// a wide pad costs a few `write_str` calls rather than one per character.
+/// Full chunks lay down `per_chunk` copies once and reuse that buffer for
+/// every chunk write; a narrow tail fills only the copies still needed, so it
+/// costs O(n) rather than O(CAP) setup.
 fn write_fill(w: &mut dyn fmt::Write, fill: char, n: usize) -> Result<(), FormatError> {
     const CAP: usize = 256;
     let mut buf = [0u8; CAP];
@@ -51,8 +57,6 @@ fn write_fill(w: &mut dyn fmt::Write, fill: char, n: usize) -> Result<(), Format
 
     let mut remaining = n;
 
-    // Full chunks: only when there are enough fills to need them, lay down
-    // `per_chunk` copies once and reuse that buffer for every chunk write.
     if remaining >= per_chunk {
         for i in 0..per_chunk {
             buf[i * plen..(i + 1) * plen].copy_from_slice(piece);
@@ -64,8 +68,6 @@ fn write_fill(w: &mut dyn fmt::Write, fill: char, n: usize) -> Result<(), Format
         }
     }
 
-    // Tail (or the whole thing, when `n < per_chunk`): fill only the copies
-    // still needed, so small pads cost O(n) rather than O(CAP) setup.
     if remaining > 0 {
         for i in 0..remaining {
             buf[i * plen..(i + 1) * plen].copy_from_slice(piece);
@@ -122,6 +124,15 @@ fn truncate_chars(s: &mut String, max: usize) {
 /// Renders one argument according to `spec` into `w`, reusing `scratch` as
 /// the buffer for the bare value.
 ///
+/// For non-numerics, precision truncates by character count and the `0` flag
+/// has no effect (only the spec's own fill/align pad), matching std; the
+/// character-count pass is skipped when there is no width to pad to.
+/// For numerics the `0` flag zero-fills sign-aware, overriding any
+/// fill/align, and precision is ignored (as in std). The `+` flag is never
+/// attached to `NaN`; the float impls render it as exactly `NaN`.
+/// `{:p}` prints the value's address; it is text-like (default left align)
+/// but its precision, like std's, is ignored.
+///
 /// # Errors
 ///
 /// Returns [`FormatError::UnsupportedFormatType`] if the argument does not
@@ -133,16 +144,22 @@ pub(crate) fn render_arg(
     w: &mut dyn fmt::Write,
     scratch: &mut String,
 ) -> Result<(), FormatError> {
+    if spec.ty == FormatType::Pointer {
+        scratch.clear();
+        write!(scratch, "0x{:x}", arg.as_ptr()).map_err(|_| FormatError::UnsupportedFormatType)?;
+        let total = scratch.chars().count();
+        return write_padded(w, spec, Align::Left, total, |w| {
+            note_write(w.write_str(scratch))
+        });
+    }
+
     scratch.clear();
     write!(scratch, "{}", Core { arg, spec }).map_err(|_| FormatError::UnsupportedFormatType)?;
 
     if !arg.is_numeric() {
-        // The `0` flag has no effect on non-numerics (same as std): only the
-        // spec's own fill/align participate in padding.
         if let Some(p) = spec.precision {
             truncate_chars(scratch, p);
         }
-        // Without a width there is nothing to pad, so skip the char count.
         if spec.width.is_none() {
             return note_write(w.write_str(scratch));
         }
@@ -155,8 +172,6 @@ pub(crate) fn render_arg(
     let (sign, digits) = if let Some(rest) = scratch.strip_prefix('-') {
         ("-", rest)
     } else if spec.sign_plus && scratch != "NaN" {
-        // std never attaches `+` to NaN; the float impls render it as
-        // exactly "NaN".
         ("+", scratch.as_str())
     } else {
         ("", scratch.as_str())
@@ -167,9 +182,6 @@ pub(crate) fn render_arg(
         ""
     };
 
-    // std semantics: when the `0` flag is set, numerics are always
-    // sign-aware zero-filled — overriding any fill/align. Precision is
-    // ignored for integers (same as std).
     if spec.zero {
         note_write(w.write_str(sign))?;
         note_write(w.write_str(prefix))?;

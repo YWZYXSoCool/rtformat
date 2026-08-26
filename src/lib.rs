@@ -1,14 +1,15 @@
 //! Runtime string formatting with `std::fmt`-compatible placeholder syntax.
 //!
 //! - `{}` implicit positional arguments; `{0}` / `{1}` explicit indices (reusable)
-//! - Types: `{:?}` `{:#?}` `{:x}` `{:X}` `{:o}` `{:b}` `{:e}` `{:E}`
+//! - Named arguments `{name}` (via the `rformat!` `name = value` form or
+//!   [`FormatBuilder::named`])
+//! - Types: `{:?}` `{:#?}` `{:x}` `{:X}` `{:x?}` `{:X?}` `{:o}` `{:b}` `{:e}`
+//!   `{:E}` `{:p}`
 //! - Alignment and fill: `{:<10}` `{:>10}` `{:^10}` `{:_>10}`
 //! - Sign / radix prefix / zero padding: `{:+}` `{:#x}` `{:010}`
 //! - Width and precision: `{:.3}` `{:1$}` `{:.1$}` (`n$` takes the width/precision from argument `n`)
 //! - `{{` / `}}` escapes
 //! - Format into any `core::fmt::Write` sink; precompiled templates via [`Template`]
-//!
-//! Not supported: named arguments `{name}`, pointers `{:p}`, hexadecimal debug `{x?}` / `{X?}`.
 //!
 //! This crate is `#![no_std]`-compatible and requires `alloc`.
 //!
@@ -144,6 +145,11 @@ pub use rtformat_derive::FormatArg;
 /// ```
 #[macro_export]
 macro_rules! rformat {
+    ($fmt: expr, $($name: ident = $value: expr),+ $(,)?) => {{
+        let mut builder = $fmt.builder();
+        $(builder = builder.named(stringify!($name), &$value);)+
+        builder.build()
+    }};
     ($fmt: expr $(, $params: expr)* $(,)?) => {
         $fmt.format(&($($params,)*))
     };

@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `FormatBuilder` is now `Clone`. Because its slots only hold references, a
+  clone is a shallow, allocation-free copy — useful when the same arguments
+  need to be formatted more than once, since the `build` methods consume the
+  builder.
+- **Named arguments** `{name}`, via the `rformat!` `name = value` form and a
+  new `FormatBuilder::named`. Named and positional placeholder channels are
+  independent and may be mixed in one template (`{a} {0}`); a missing name
+  yields the new `FormatError::NamedParameterNotFound`.
+- **Pointers** `{:p}`, rendering the borrowed value's memory address
+  (`0x` + lowercase hex). Output is nondeterministic (ASLR), so it is asserted
+  for shape rather than exact value.
+- **Hexadecimal debug** `{x?}` / `{X?}` for integers, which collapse onto the
+  existing radix path (`{:#x?}` renders `0xff`, `{:010x?}` zero-pads).
+
+### Changed (breaking)
+
+- `FormatParam::visit` now yields `(Option<&str>, &dyn FormatArg)` instead of
+  `&dyn FormatArg`: each argument carries an optional name. Tuple impls pass
+  `None`; hand-written `FormatParam` impls must be updated. This unifies
+  positional and named lookups behind one type-erased boundary.
+- `FormatType` gained `Pointer`, `DebugLowerHex`, and `DebugUpperHex`
+  variants; exhaustive external matches on it now need new arms. The
+  `#[derive(FormatArg)]` impls need no change (unknown types still reject).
+- The builder path now collects a small per-call `Args` (a `Vec` of
+  trait-object references) to carry the two arg channels through rendering;
+  output is unchanged and a single value-payload scratch buffer is still
+  reused across all placeholders.
+- Bumped the `syn` dependency in `rtformat-derive` from 2.0 to 3.0
+  ([#2](https://github.com/YWZYXSoCool/rtformat/pull/2)). Public API and
+  generated code are unchanged, so this is a `major` upgrade on the
+  dependency itself but not on `rtformat`.
+- Updated the CI `actions/checkout` from v4 to v7
+  ([#1](https://github.com/YWZYXSoCool/rtformat/pull/1)). CI only; no
+  effect on the crate.
+
 ## [0.1.4] - 2026-07-30
 
 ### Added

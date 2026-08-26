@@ -176,7 +176,7 @@ fn errors() {
     assert_eq!("}".try_format(&()), Err(FormatError::InvalidFormatString));
     assert_eq!(
         "{name}".try_format(&("v",)),
-        Err(FormatError::InvalidFormatString)
+        Err(FormatError::NamedParameterNotFound)
     );
     assert_eq!(
         "{:0$}".try_format(&(42, 5)),
@@ -187,7 +187,7 @@ fn errors() {
         Err(FormatError::UnsupportedFormatType)
     );
     assert_eq!(
-        "{:p}".try_format(&(1,)),
+        "{:x?}".try_format(&("str",)),
         Err(FormatError::UnsupportedFormatType)
     );
     assert_eq!(
@@ -251,12 +251,14 @@ fn template_parse_errors() {
     assert_eq!(Template::parse("{"), Err(FormatError::InvalidFormatString));
     assert_eq!(Template::parse("}"), Err(FormatError::InvalidFormatString));
     assert_eq!(
-        Template::parse("{name}"),
-        Err(FormatError::InvalidFormatString)
-    );
-    assert_eq!(
         Template::parse("{:q}"),
         Err(FormatError::UnsupportedFormatType)
+    );
+    // Named placeholders parse fine; the missing name surfaces at format time.
+    let named = Template::parse("{name}").unwrap();
+    assert_eq!(
+        named.try_format(&("v",)),
+        Err(FormatError::NamedParameterNotFound)
     );
     // Argument errors surface at format time, not parse time:
     let tpl = Template::parse("{} {}").unwrap();
@@ -306,6 +308,105 @@ fn write_to_reports_sink_errors() {
         "hello {}".try_write_to(&mut Limited(0), &("x",)),
         Err(FormatError::WriteFailed)
     );
+}
+
+#[test]
+fn named_args_macro_and_builder() {
+    assert_eq!(rformat!("{name}", name = "v"), "v");
+    assert_eq!(rformat!("{a} {b} {a}", a = 1, b = 2), "1 2 1");
+    // Named and positional channels are independent and can be mixed, here
+    // through the builder (the `rformat!` macro is all-named or all-positional).
+    assert_eq!(
+        "{a} {0}".builder().named("a", "hi").arg("x").build(),
+        "hi x"
+    );
+    assert_eq!(
+        "{greeting}, {0}!"
+            .builder()
+            .named("greeting", "hi")
+            .arg("world")
+            .build(),
+        "hi, world!"
+    );
+    assert_eq!(
+        "{a} {} {b}"
+            .builder()
+            .named("a", &1)
+            .arg(&2)
+            .named("b", &3)
+            .build(),
+        "1 2 3"
+    );
+    // `named_args` batch-loads `(name, value)` pairs, like `args` for
+    // positional arguments; values must share one type.
+    assert_eq!(
+        "{a} {b} {c}"
+            .builder()
+            .named_args([("a", &1), ("b", &2), ("c", &3)])
+            .build(),
+        "1 2 3"
+    );
+    assert_eq!(
+        "{greeting}, {name}!"
+            .builder()
+            .named_args([("greeting", "hi"), ("name", "world")])
+            .build(),
+        "hi, world!"
+    );
+    // A named placeholder with no matching named argument errors.
+    assert_eq!(
+        "{a} {}".builder().arg(&1).try_build(),
+        Err(FormatError::NamedParameterNotFound)
+    );
+}
+
+#[test]
+fn named_with_spec() {
+    assert_eq!(rformat!("{v:<6}|{v}", v = "ab"), "ab    |ab");
+    assert_eq!(rformat!("{n:03}", n = 42), "042");
+}
+
+#[test]
+fn named_arity_ignored() {
+    assert_eq!(Template::parse("{a} {b}").unwrap().arity(), 0);
+    let tpl = Template::parse("{} {a}").unwrap();
+    assert_eq!(tpl.arity(), 1);
+    assert_eq!(
+        tpl.try_format(&(1,)),
+        Err(FormatError::NamedParameterNotFound)
+    );
+    assert_eq!("{} {a}".builder().arg(&1).named("a", "x").build(), "1 x");
+}
+
+#[test]
+fn hex_debug() {
+    assert_eq!(rformat!("{:x?}", 255u32), "ff");
+    assert_eq!(rformat!("{:X?}", 255u32), "FF");
+    assert_eq!(rformat!("{:#x?}", 255u32), "0xff");
+    assert_eq!(rformat!("{:#X?}", 255u32), "0xFF");
+    assert_eq!(rformat!("{:010x?}", 255u32), "00000000ff");
+    assert_eq!(rformat!("{:5x?}", 255u32), "   ff");
+    assert_eq!(rformat!("{:x?}", -1i32), "ffffffff");
+}
+
+#[test]
+fn pointer_shape() {
+    let whole = rformat!("{:p}", &42i32);
+    assert!(
+        whole.starts_with("0x"),
+        "pointer should start with 0x, got {whole}"
+    );
+    let hex = &whole[2..];
+    assert!(
+        usize::from_str_radix(hex, 16).is_ok(),
+        "tail should be hex, got {hex}"
+    );
+
+    // Like std, width/fill apply, the prefix stays, and precision is ignored.
+    let wide = rformat!("{:>20p}", &0u8);
+    assert!(wide.starts_with(' ') && wide.trim_start().starts_with("0x"));
+    let precise = rformat!("{:.3p}", &0u8);
+    assert!(precise.starts_with("0x") && precise.len() > 4);
 }
 
 #[test]

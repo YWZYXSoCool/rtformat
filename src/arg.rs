@@ -21,6 +21,12 @@ pub enum FormatType {
     LowerExp,
     /// `{:E}`
     UpperExp,
+    /// `{:p}` — the memory address of the value.
+    Pointer,
+    /// `{:x?}` — Debug, but integers rendered in lowercase hex.
+    DebugLowerHex,
+    /// `{:X?}` — Debug, but integers rendered in uppercase hex.
+    DebugUpperHex,
 }
 
 /// A value that can be substituted into a `{}` placeholder.
@@ -102,6 +108,15 @@ pub trait FormatArg {
     fn as_usize(&self) -> Option<usize> {
         None
     }
+
+    /// The memory address of this value, used by `{:p}`.
+    ///
+    /// Since every argument is supplied by reference, this resolves to the
+    /// address of the borrowed data. The default is always correct and is only
+    /// overridable so a wrapper type could report a nested payload's address.
+    fn as_ptr(&self) -> usize {
+        core::ptr::from_ref(self) as *const () as usize
+    }
 }
 
 macro_rules! impl_format_arg_int {
@@ -124,6 +139,9 @@ macro_rules! impl_format_arg_int {
                     FormatType::Binary => fmt::Binary::fmt(self, f),
                     FormatType::LowerExp => fmt::LowerExp::fmt(self, f),
                     FormatType::UpperExp => fmt::UpperExp::fmt(self, f),
+                    FormatType::DebugLowerHex => fmt::LowerHex::fmt(self, f),
+                    FormatType::DebugUpperHex => fmt::UpperHex::fmt(self, f),
+                    FormatType::Pointer => Err(fmt::Error),
                 }
             }
             fn is_numeric(&self) -> bool { true }

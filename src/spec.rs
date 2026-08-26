@@ -1,5 +1,6 @@
-use crate::arg::{FormatArg, FormatType};
+use crate::arg::FormatType;
 use crate::error::FormatError;
+use crate::param::Args;
 
 /// Alignment of the rendered value within its width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,11 +71,8 @@ impl RawSpec {
     /// Returns [`FormatError::InsufficientParameters`] if a referenced index
     /// is out of range, or [`FormatError::ExpectedUsize`] if the referenced
     /// argument is not an unsigned integer.
-    pub(crate) fn resolve(self, args: &[&dyn FormatArg]) -> Result<Spec, FormatError> {
-        fn resolve_count(
-            c: Option<Count>,
-            args: &[&dyn FormatArg],
-        ) -> Result<Option<usize>, FormatError> {
+    pub(crate) fn resolve(self, args: &Args) -> Result<Spec, FormatError> {
+        fn resolve_count(c: Option<Count>, args: &Args) -> Result<Option<usize>, FormatError> {
             match c {
                 None => Ok(None),
                 Some(Count::Lit(n)) => Ok(Some(n)),
@@ -97,29 +95,41 @@ impl RawSpec {
     }
 }
 
+/// The argument part of a `{...}` placeholder: a positional index, or a
+/// named argument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ArgRef<'t> {
+    /// `{}` — an implicit positional index; the caller assigns the next
+    /// implicit counter.
+    Implicit,
+    /// `{0}` / `{1}` — an explicit positional index.
+    Position(usize),
+    /// `{name}` — a named argument, looked up against the supplied named args.
+    Named(&'t str),
+}
+
 /// Parses the inside of a `{...}` placeholder (without the braces) and
-/// returns `(explicit index, spec)`. A `None` index means an implicit
-/// positional argument.
+/// returns `(argument ref, spec)`.
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::InvalidFormatString`] for named arguments or an
-/// unparseable spec, and propagates errors from [`parse_spec`].
-pub(crate) fn parse_placeholder(inner: &str) -> Result<(Option<usize>, RawSpec), FormatError> {
+/// Returns [`FormatError::InvalidFormatString`] for an unparseable spec, and
+/// propagates errors from [`parse_spec`].
+pub(crate) fn parse_placeholder(inner: &str) -> Result<(ArgRef<'_>, RawSpec), FormatError> {
     let (arg_part, spec_part) = match inner.find(':') {
         Some(i) => (&inner[..i], &inner[i + 1..]),
         None => (inner, ""),
     };
 
-    let index = if arg_part.is_empty() {
-        None
+    let arg = if arg_part.is_empty() {
+        ArgRef::Implicit
     } else if arg_part.bytes().all(|b| b.is_ascii_digit()) {
-        Some(parse_usize(arg_part).ok_or(FormatError::InvalidFormatString)?)
+        ArgRef::Position(parse_usize(arg_part).ok_or(FormatError::InvalidFormatString)?)
     } else {
-        return Err(FormatError::InvalidFormatString);
+        ArgRef::Named(arg_part)
     };
 
-    Ok((index, parse_spec(spec_part)?))
+    Ok((arg, parse_spec(spec_part)?))
 }
 
 /// Parses a non-empty ASCII digit string into a `usize`.
@@ -134,12 +144,16 @@ fn parse_usize(s: &str) -> Option<usize> {
 /// Parses a format spec with the grammar
 /// `[[fill]align][sign]['#']['0'][width]['.' precision][type]`.
 ///
+/// Only the `[fill]align` prefix is scanned at character granularity, because
+/// the fill character may be multibyte; everything after it is ASCII and is
+/// indexed by byte, avoiding a `Vec<char>` allocation.
+///
 /// # Errors
 ///
 /// Returns [`FormatError::InvalidFormatString`] for malformed input (e.g. a
 /// dangling `$`, an empty precision), and
-/// [`FormatError::UnsupportedFormatType`] for unknown or unsupported type
-/// characters (e.g. `p`, `x?`).
+/// [`FormatError::UnsupportedFormatType`] for an unknown type character
+/// (e.g. `q`).
 fn parse_spec(s: &str) -> Result<RawSpec, FormatError> {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -163,9 +177,6 @@ fn parse_spec(s: &str) -> Result<RawSpec, FormatError> {
         }
     }
 
-    // `[fill]align` prefix: the fill character may be multibyte, so this is
-    // the only part scanned at char granularity. Everything after it is ASCII
-    // and is indexed by byte, avoiding a `Vec<char>` allocation.
     let mut chars = s.char_indices();
     if let Some((_, c)) = chars.next() {
         if let Some(a) = align_of(c) {
@@ -224,10 +235,13 @@ fn parse_spec(s: &str) -> Result<RawSpec, FormatError> {
         "?" => FormatType::Debug,
         "x" => FormatType::LowerHex,
         "X" => FormatType::UpperHex,
+        "x?" => FormatType::DebugLowerHex,
+        "X?" => FormatType::DebugUpperHex,
         "o" => FormatType::Octal,
         "b" => FormatType::Binary,
         "e" => FormatType::LowerExp,
         "E" => FormatType::UpperExp,
+        "p" => FormatType::Pointer,
         _ => return Err(FormatError::UnsupportedFormatType),
     };
 

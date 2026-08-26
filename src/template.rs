@@ -5,8 +5,8 @@ use core::fmt;
 use crate::arg::FormatArg;
 use crate::engine::render_arg;
 use crate::error::FormatError;
-use crate::param::{FormatParam, collect_args};
-use crate::spec::{RawSpec, parse_placeholder};
+use crate::param::{Args, FormatParam, collect_args};
+use crate::spec::{ArgRef, RawSpec, parse_placeholder};
 
 /// One piece of a parsed [`Template`].
 #[derive(Clone, Debug, PartialEq)]
@@ -15,10 +15,10 @@ enum Segment<'t> {
     Literal(&'t str),
     /// One literal `{` or `}` originating from a `{{` / `}}` escape.
     Escaped(char),
-    /// One `{...}` placeholder. The positional index is fully resolved at
-    /// parse time (implicit counters are materialized); only `n$`
+    /// One `{...}` placeholder. The argument reference is fully resolved at
+    /// parse time (implicit positional counters are materialized); only `n$`
     /// width/precision counts still await the actual arguments.
-    Placeholder { index: usize, spec: RawSpec },
+    Placeholder { arg: ArgRef<'t>, spec: RawSpec },
 }
 
 /// A template string parsed once and formattable many times.
@@ -59,11 +59,10 @@ impl<'t> Template<'t> {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidFormatString`] for unbalanced braces,
-    /// named arguments, or an illegal spec, and
-    /// [`FormatError::UnsupportedFormatType`] for unknown or unsupported
-    /// type characters. Argument-count and value errors cannot be detected
-    /// until format time.
+    /// Returns [`FormatError::InvalidFormatString`] for unbalanced braces or
+    /// an illegal spec, and [`FormatError::UnsupportedFormatType`] for an
+    /// unknown type character. Argument-count and value errors cannot be
+    /// detected until format time.
     pub fn parse(template: &'t str) -> Result<Self, FormatError> {
         let mut segments: Vec<Segment<'t>> = Vec::new();
         let mut min_args = 0usize;
@@ -95,20 +94,10 @@ impl<'t> Template<'t> {
                         .find('}')
                         .map(|p| inner_start + p)
                         .ok_or(FormatError::InvalidFormatString)?;
-                    let (index, spec) = parse_placeholder(&template[inner_start..close])?;
-                    let index = match index {
-                        Some(n) => n,
-                        None => {
-                            let n = implicit;
-                            implicit += 1;
-                            n
-                        }
-                    };
-                    min_args = min_args.max(index + 1);
-                    if let Some(p) = spec.max_param_ref() {
-                        min_args = min_args.max(p + 1);
-                    }
-                    segments.push(Segment::Placeholder { index, spec });
+                    let (arg, spec) = parse_placeholder(&template[inner_start..close])?;
+                    let (arg, contribution) = Self::resolve_placeholder(arg, &spec, &mut implicit);
+                    min_args = min_args.max(contribution);
+                    segments.push(Segment::Placeholder { arg, spec });
                     i = close + 1;
                     literal_start = i;
                 }
@@ -135,6 +124,32 @@ impl<'t> Template<'t> {
     /// placeholder indices and `n$` width/precision references).
     pub fn arity(&self) -> usize {
         self.min_args
+    }
+
+    /// Resolves an implicit placeholder to the next positional counter and
+    /// returns the placeholder's contribution to the template's positional
+    /// arity (0 for a named placeholder, which resolves by name instead).
+    fn resolve_placeholder(
+        arg: ArgRef<'t>,
+        spec: &RawSpec,
+        implicit: &mut usize,
+    ) -> (ArgRef<'t>, usize) {
+        let resolved = match arg {
+            ArgRef::Implicit => {
+                let n = *implicit;
+                *implicit += 1;
+                ArgRef::Position(n)
+            }
+            other => other,
+        };
+        let contribution = match resolved {
+            ArgRef::Position(index) => {
+                let param = spec.max_param_ref().map_or(0, |p| p + 1);
+                index.saturating_add(1).max(param)
+            }
+            _ => 0,
+        };
+        (resolved, contribution)
     }
 
     /// Formats `param` into a new `String`.
@@ -188,14 +203,10 @@ impl<'t> Template<'t> {
     }
 
     /// Renders the parsed segments against `args` into `w`. A single
-    /// scratch buffer is reused across placeholders, so a call allocates
-    /// at most once for the value payloads regardless of template length.
-    pub(crate) fn render(
-        &self,
-        args: &[&dyn FormatArg],
-        w: &mut dyn fmt::Write,
-    ) -> Result<(), FormatError> {
-        if args.len() < self.min_args {
+    /// scratch buffer is reused across placeholders, so the value payloads
+    /// allocate at most once regardless of template length.
+    pub(crate) fn render(&self, args: &Args, w: &mut dyn fmt::Write) -> Result<(), FormatError> {
+        if args.positional_len() < self.min_args {
             return Err(FormatError::InsufficientParameters);
         }
         let mut scratch = String::new();
@@ -203,15 +214,32 @@ impl<'t> Template<'t> {
             match segment {
                 Segment::Literal(text) => note_sink(w.write_str(text))?,
                 Segment::Escaped(c) => note_sink(w.write_char(*c))?,
-                Segment::Placeholder { index, spec } => {
-                    let arg = args
-                        .get(*index)
-                        .ok_or(FormatError::InsufficientParameters)?;
+                Segment::Placeholder { arg, spec } => {
+                    let arg = Self::resolve_arg(arg, args)?;
                     render_arg(arg, spec.resolve(args)?, w, &mut scratch)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Resolves a parsed argument reference against `args`.
+    /// # Errors
+    ///
+    /// Returns [`FormatError::InsufficientParameters`] for an out-of-range
+    /// positional index, or [`FormatError::NamedParameterNotFound`] for a
+    /// name with no matching named argument.
+    fn resolve_arg<'a>(
+        arg: &ArgRef<'t>,
+        args: &'a Args,
+    ) -> Result<&'a dyn FormatArg, FormatError> {
+        match arg {
+            ArgRef::Position(index) => args.get(*index).ok_or(FormatError::InsufficientParameters),
+            ArgRef::Implicit => unreachable!("implicit indexes are resolved at parse"),
+            ArgRef::Named(name) => args
+                .get_named(name)
+                .ok_or(FormatError::NamedParameterNotFound),
+        }
     }
 }
 

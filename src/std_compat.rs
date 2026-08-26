@@ -41,6 +41,12 @@ fn integers() {
         assert_same!("{:#X}", v);
         assert_same!("{:#o}", v);
         assert_same!("{:#b}", v);
+        // hexadecimal debug collapses to the radix path for integers
+        assert_same!("{:x?}", v);
+        assert_same!("{:X?}", v);
+        assert_same!("{:#x?}", v);
+        assert_same!("{:#X?}", v);
+        assert_same!("{:010x?}", v);
     }
     assert_same!("{}", u128::MAX);
     assert_same!("{:#x}", i128::MIN);
@@ -162,6 +168,30 @@ fn precision() {
     assert_same!("{:08.4}", -42);
     assert_same!("{:8.4}", -42);
     assert_same!("{:10.5}", 42);
+}
+
+#[test]
+fn named_arguments() {
+    // All-named macros match std exactly.
+    assert_eq!(
+        crate::rformat!("{a} {b} {a}", a = 1, b = 2),
+        std::format!("{a} {b} {a}", a = 1, b = 2)
+    );
+    assert_eq!(
+        crate::rformat!("{x:<6}|{y:05}", x = "ab", y = 42),
+        std::format!("{x:<6}|{y:05}", x = "ab", y = 42)
+    );
+    // Mixed named + positional templates are exercised through the builder
+    // (whose output must match std's mixed macro). Positional args come first,
+    // matching std's ordering rule.
+    assert_eq!(
+        "{greeting}, {0}!"
+            .builder()
+            .named("greeting", "hi")
+            .arg("world")
+            .build(),
+        std::format!("{greeting}, {0}!", "world", greeting = "hi")
+    );
 }
 
 #[test]

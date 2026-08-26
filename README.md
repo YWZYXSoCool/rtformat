@@ -15,7 +15,10 @@ you already know.
 ## Features
 
 - `{}` implicit positional arguments; `{0}` / `{1}` explicit indices (reusable)
-- Types: `{:?}` `{:#?}` `{:x}` `{:X}` `{:o}` `{:b}` `{:e}` `{:E}`
+- Named arguments `{name}` (via the `rformat!` `name = value` form or
+  `FormatBuilder::named`)
+- Types: `{:?}` `{:#?}` `{:x}` `{:X}` `{:x?}` `{:X?}` `{:o}` `{:b}` `{:e}`
+  `{:E}` `{:p}`
 - Alignment and fill: `{:<10}` `{:>10}` `{:^10}` `{:_>10}`
 - Sign / radix prefix / zero padding: `{:+}` `{:#x}` `{:010}`
 - Width and precision: `{:.3}` `{:1$}` `{:.1$}` (`n$` takes the width/precision
@@ -26,9 +29,6 @@ you already know.
 - Precompiled templates: `Template::parse` parses once, formats many times
 - Output into any `core::fmt::Write` sink (`write_to` / `try_write_to`)
 - `#![no_std]`-compatible (requires `alloc`)
-
-Not supported: named arguments `{name}`, pointers `{:p}`, hexadecimal debug
-`{x?}` / `{X?}`.
 
 ## Usage
 
@@ -48,6 +48,31 @@ assert_eq!(rformat!("Hello {}!", "world"), "Hello world!");
 assert_eq!(rformat!("{0} + {1} = {2}", 1, 2, 3), "1 + 2 = 3");
 assert_eq!(rformat!("{:#010x}", 255), "0x000000ff");
 assert_eq!(rformat!("{:.2}", 3.14159), "3.14");
+```
+
+### Named arguments
+
+`rformat!` accepts a `name = value` form for named placeholders `{name}`:
+
+```rust
+use rtformat::rformat;
+
+assert_eq!(rformat!("{greeting}, {who}!", greeting = "Hello", who = "Rust"),
+           "Hello, Rust!");
+```
+
+Named and positional placeholders can be mixed in one template; use
+`FormatBuilder` for that, since the `rformat!` macro is all-named or
+all-positional:
+
+```rust
+use rtformat::Format;
+
+let s = "{greeting}, {0}!".builder()
+    .named("greeting", "Hello")
+    .arg("Rust")
+    .build();
+assert_eq!(s, "Hello, Rust!");
 ```
 
 ### The `Format` trait

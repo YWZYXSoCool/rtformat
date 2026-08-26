@@ -4,6 +4,7 @@ use core::fmt;
 
 use crate::arg::{FormatArg, FormatType};
 use crate::error::FormatError;
+use crate::param::Args;
 use crate::template::Template;
 
 /// Incrementally formats a template string by adding one argument at a time.
@@ -14,6 +15,12 @@ use crate::template::Template;
 /// [`build_to`](FormatBuilder::build_to) /
 /// [`try_build_to`](FormatBuilder::try_build_to) to write into an existing
 /// [`core::fmt::Write`] sink.
+///
+/// The argument methods take and return the builder by value, so calls
+/// chain fluently; in loops or conditionals, reassign the result
+/// (`b = b.arg(x)`). The `build` methods consume the builder — to format
+/// the same arguments more than once, [`clone`](Clone::clone) it first,
+/// which is cheap because slots only hold references.
 ///
 /// # Examples
 ///
@@ -26,17 +33,34 @@ use crate::template::Template;
 /// let width = 5;
 /// let s = "{:1$}".builder().arg("ab").arg(&width).build();
 /// assert_eq!(s, "ab   ");
+///
+/// // Incremental assembly via reassignment:
+/// let mut b = "{} {}".builder();
+/// for part in ["hello", "world"] {
+///     b = b.arg(part);
+/// }
+/// assert_eq!(b.build(), "hello world");
+///
+/// // `build` consumes; clone (cheap — only references are copied) to reuse:
+/// let b = "{} + {}".builder().arg(&1).arg(&2);
+/// assert_eq!(b.clone().build(), "1 + 2");
+/// assert_eq!(b.build(), "1 + 2");
 /// ```
+#[derive(Clone)]
 pub struct FormatBuilder<'template, 'arg> {
     template: &'template str,
-    slots: Vec<ArgSlot<'arg>>,
+    positional: Vec<ArgSlot<'arg>>,
+    named: Vec<(&'arg str, ArgSlot<'arg>)>,
 }
 
 impl<'template, 'arg> FormatBuilder<'template, 'arg> {
     pub(crate) fn new(template: &'template str) -> Self {
+        let cap = template.bytes().filter(|&b| b == b'{').count();
+
         Self {
             template,
-            slots: Vec::new(),
+            positional: Vec::with_capacity(cap),
+            named: Vec::new(),
         }
     }
 
@@ -47,7 +71,56 @@ impl<'template, 'arg> FormatBuilder<'template, 'arg> {
     /// reference to a [`FormatArg`] type, including bare string literals
     /// (`.arg("text")`).
     pub fn arg<A: FormatArgRef<'arg>>(mut self, arg: A) -> Self {
-        self.slots.push(arg.into_slot());
+        self.positional.push(arg.into_slot());
+        self
+    }
+
+    /// Adds a named argument, addressable by `{name}` in the template.
+    ///
+    /// Named and positional arguments are independent channels, so they can be
+    /// mixed: `{name}` resolves against [`named`](FormatBuilder::named) slots,
+    /// while `{0}` / `{}` resolve against [`arg`](FormatBuilder::arg) slots.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rtformat::Format;
+    ///
+    /// assert_eq!("{greeting}, {0}!".builder().named("greeting", "hi").arg("world").build(), "hi, world!");
+    /// ```
+    pub fn named<A: FormatArgRef<'arg>>(mut self, name: &'arg str, arg: A) -> Self {
+        self.named.push((name, arg.into_slot()));
+        self
+    }
+
+    /// Appends multiple named arguments from an iterator of `(name, value)`
+    /// pairs.
+    ///
+    /// A convenience for repeated [`named`](FormatBuilder::named) calls.
+    /// Because iterators are homogeneous, every value must share one concrete
+    /// type — to mix types, chain [`named`](FormatBuilder::named) calls
+    /// instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rtformat::Format;
+    ///
+    /// let s = "{greeting}, {name}!"
+    ///     .builder()
+    ///     .named_args([("greeting", "hi"), ("name", "world")])
+    ///     .build();
+    /// assert_eq!(s, "hi, world!");
+    /// ```
+    pub fn named_args<I>(mut self, args: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: NamedArgRef<'arg>,
+    {
+        for pair in args.into_iter() {
+            let (name, slot) = pair.into_named();
+            self.named.push((name, slot));
+        }
         self
     }
 
@@ -76,7 +149,8 @@ impl<'template, 'arg> FormatBuilder<'template, 'arg> {
         I: IntoIterator,
         I::Item: FormatArgRef<'arg>,
     {
-        self.slots.extend(args.into_iter().map(|a| a.into_slot()));
+        self.positional
+            .extend(args.into_iter().map(|a| a.into_slot()));
         self
     }
 
@@ -135,11 +209,13 @@ impl<'template, 'arg> FormatBuilder<'template, 'arg> {
     /// [`Format::try_format`](crate::Format::try_format), plus
     /// [`FormatError::WriteFailed`] if the sink rejects a write.
     pub fn try_build_to(self, sink: &mut dyn fmt::Write) -> Result<(), FormatError> {
-        let args: Vec<&dyn FormatArg> = self
-            .slots
-            .iter()
-            .map(|slot| slot as &dyn FormatArg)
-            .collect();
+        let mut args = Args::new();
+        for slot in &self.positional {
+            args.push(None, slot);
+        }
+        for (name, slot) in &self.named {
+            args.push(Some(name), slot);
+        }
         Template::parse(self.template)?.render(&args, sink)
     }
 }
@@ -165,9 +241,25 @@ impl<'a> FormatArgRef<'a> for &'a str {
     }
 }
 
+/// A `(name, value)` pair accepted by [`FormatBuilder::named_args`].
+///
+/// Implemented for `(&'a str, N)` where `N: FormatArgRef`.
+pub trait NamedArgRef<'a> {
+    #[doc(hidden)]
+    fn into_named(self) -> (&'a str, ArgSlot<'a>);
+}
+
+impl<'a, N: FormatArgRef<'a>> NamedArgRef<'a> for (&'a str, N) {
+    fn into_named(self) -> (&'a str, ArgSlot<'a>) {
+        let (name, value) = self;
+        (name, value.into_slot())
+    }
+}
+
 /// Storage for one builder argument. `Str` exists because `&str` cannot be
 /// coerced to `&dyn FormatArg` (`str` is not `Sized`).
 #[doc(hidden)]
+#[derive(Clone, Copy)]
 pub enum ArgSlot<'a> {
     Dyn(&'a dyn FormatArg),
     Str(&'a str),
